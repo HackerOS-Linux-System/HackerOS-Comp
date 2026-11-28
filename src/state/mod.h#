@@ -1,0 +1,577 @@
+using "2026"
+use "std -> conv" from "conv"
+mod consts
+mod layout
+mod json
+mod keybind
+mod config
+mod vcn
+
+;; Compositor state + window management — port of src/state/mod.rs (the parts that are policy;
+;; rendering, buffers and protocol plumbing live in volcan/Louvre now).
+;; A window id is its volcan surface handle (stable for the life of the surface).
+
+pub struct Win is
+    pub id: int
+    pub ws: int
+    pub title: string
+    pub app_id: string
+    pub floating: bool
+    pub minimized: bool      ;; user/IPC minimise (kept across workspace switches)
+    pub maximized: bool
+    pub fullscreen: bool
+    pub hidden: bool         ;; hidden only because it sits on another workspace
+    pub pinned: bool         ;; PinSurface panel — never tiled
+    pub fx: int              ;; remembered floating geometry
+    pub fy: int
+    pub fw: int
+    pub fh: int
+end
+
+pub struct Pin is
+    pub app_id: string
+    pub edge: int            ;; 0 top, 1 bottom
+    pub thickness: int
+end
+
+pub struct Grab is
+    pub kind: int            ;; 0 none, 1 move, 2 resize
+    pub win: int
+    pub cx: f64
+    pub cy: f64
+    pub wx: int
+    pub wy: int
+    pub ww: int
+    pub wh: int
+end
+
+pub struct State is
+    pub cfg: config::Config
+    pub kb: keybind::Keybindings
+    pub extern_name: string
+    pub wins: [Win]
+    pub current_ws: int
+    pub ws_count: int
+    pub ws_tiling: [bool]
+    pub focused: int
+    pub pins: [Pin]
+    pub grab: Grab
+    pub running: bool
+    pub locked: bool
+    pub blank: bool
+    pub last_input_ms: int
+    pub dirty: bool           ;; windows/workspaces changed → publish to subscribers
+    pub hdr_enabled: bool
+    pub reload_requested: bool
+    pub log: [string]
+end
+
+pub fn new_state(cfg: config::Config, extern_name: string) -> State is
+    let mut t: [bool] = []
+    let mut i: int = 0
+    while i < cfg.ws_count is
+        t.push(cfg.default_tiling)
+        i += 1
+    end
+    let s: State = State {
+        cfg: cfg, kb: keybind::empty(), extern_name: extern_name, wins: [], current_ws: 0,
+        ws_count: cfg.ws_count, ws_tiling: t, focused: 0, pins: [],
+        grab: Grab { kind: 0, win: 0, cx: 0.0, cy: 0.0, wx: 0, wy: 0, ww: 0, wh: 0 },
+        running: true, locked: false, blank: false, last_input_ms: 0, dirty: true,
+        hdr_enabled: false, reload_requested: false, log: []
+    }
+    rebuild_bindings(s)
+    return s
+end
+
+pub fn note(s: State, line: string) is
+    s.log.push(line)
+    if array_len(s.log) > 200 is
+        let mut keep: [string] = []
+        let mut i: int = 100
+        while i < array_len(s.log) is
+            keep.push(s.log[i])
+            i += 1
+        end
+        s.log = keep
+    end
+end
+
+;; Resolves every configured combo through volcan::key_code. Bad combos are reported, never fatal.
+pub fn rebuild_bindings(s: State) is
+    let kb: keybind::Keybindings = keybind::empty()
+    let mut i: int = 0
+    while i < array_len(s.cfg.kb_actions) is
+        let c: keybind::KeyCombo = keybind::parse_combo(s.cfg.kb_combos[i])
+        if !c.ok is
+            note(s, "keybinding '" + s.cfg.kb_actions[i] + "': " + c.error)
+        else is
+            let code: int = vcn::key_code(c.key)
+            if code <= 0 is
+                note(s, "keybinding '" + s.cfg.kb_actions[i] + "': unknown key '" + c.key + "'")
+            else is
+                keybind::add(kb, s.cfg.kb_actions[i], c.mods, code, c.key)
+            end
+        end
+        i += 1
+    end
+    s.kb = kb
+end
+
+;; ── lookup ────────────────────────────────────────────────────────────────────────────
+
+pub fn index_of(s: State, id: int) -> int is
+    let mut i: int = 0
+    while i < array_len(s.wins) is
+        if s.wins[i].id == id is return i end
+        i += 1
+    end
+    return -1
+end
+
+pub fn has(s: State, id: int) -> bool is
+    return index_of(s, id) >= 0
+end
+
+fn tiling_on(s: State, ws: int) -> bool is
+    if ws < 0 || ws >= array_len(s.ws_tiling) is return false end
+    return s.ws_tiling[ws]
+end
+
+pub fn is_tiled(s: State, w: Win) -> bool is
+    return !w.floating && !w.minimized && !w.fullscreen && !w.maximized && !w.pinned && !w.hidden && tiling_on(s, w.ws)
+end
+
+;; ── geometry ───────────────────────────────────────────────────────────────────────────
+
+pub fn primary_output() -> vcn::OutGeo is
+    let outs: [int] = vcn::outputs()
+    if array_len(outs) == 0 is
+        return vcn::OutGeo { handle: 0, name: "none", x: 0, y: 0, w: 1280, h: 720, scale: 1.0, refresh_mhz: 60000, ax: 0, ay: 0, aw: 1280, ah: 720 }
+    end
+    return vcn::output_geo(outs[0])
+end
+
+;; Usable area of the primary output minus the space reserved by pinned panels.
+pub fn work_area(s: State, o: vcn::OutGeo) -> layout::Rect is
+    let mut top: int = 0
+    let mut bottom: int = 0
+    let mut i: int = 0
+    while i < array_len(s.pins) is
+        if s.pins[i].edge == 0 is top = top + s.pins[i].thickness else is bottom = bottom + s.pins[i].thickness end
+        i += 1
+    end
+    let h: int = o.ah - top - bottom
+    return layout::rect(o.ax, o.ay + top, o.aw, h)
+end
+
+fn tiling_cfg(s: State) -> layout::TilingConfig is
+    return layout::TilingConfig { master_ratio: s.cfg.master_ratio, gaps_px: s.cfg.gaps_px, stack_side: s.cfg.stack_side }
+end
+
+fn place_pins(s: State, o: vcn::OutGeo) is
+    let mut top_used: int = 0
+    let mut bottom_used: int = 0
+    let mut i: int = 0
+    while i < array_len(s.wins) is
+        let w: Win = s.wins[i]
+        if w.pinned && !w.hidden is
+            let mut k: int = 0
+            while k < array_len(s.pins) is
+                let p: Pin = s.pins[k]
+                if p.app_id == w.app_id is
+                    if p.edge == 0 is
+                        vcn::move_to(w.id, o.ax, o.ay + top_used)
+                        top_used += p.thickness
+                    else is
+                        bottom_used += p.thickness
+                        vcn::move_to(w.id, o.ax, o.ay + o.ah - bottom_used)
+                    end
+                    vcn::resize(w.id, o.aw, p.thickness)
+                end
+                k += 1
+            end
+        end
+        i += 1
+    end
+end
+
+;; Re-applies visibility (workspace hiding) and geometry for every window. Idempotent.
+pub fn relayout(s: State) is
+    let o: vcn::OutGeo = primary_output()
+    let mut i: int = 0
+    while i < array_len(s.wins) is
+        let w: Win = s.wins[i]
+        let on_ws: bool = w.ws == s.current_ws
+        if on_ws && w.hidden is
+            w.hidden = false
+            if !w.minimized is vcn::set_minimized(w.id, false) end
+        end
+        if !on_ws && !w.hidden is
+            w.hidden = true
+            vcn::set_minimized(w.id, true)
+        end
+        i += 1
+    end
+    place_pins(s, o)
+    let area: layout::Rect = work_area(s, o)
+    let mut tiled: [int] = []
+    i = 0
+    while i < array_len(s.wins) is
+        if is_tiled(s, s.wins[i]) && s.wins[i].ws == s.current_ws is tiled.push(s.wins[i].id) end
+        i += 1
+    end
+    let rects: [layout::Rect] = layout::compute_layout(area, array_len(tiled), tiling_cfg(s))
+    i = 0
+    while i < array_len(tiled) is
+        let r: layout::Rect = rects[i]
+        vcn::move_to(tiled[i], r.x, r.y)
+        vcn::resize(tiled[i], r.w, r.h)
+        i += 1
+    end
+    i = 0
+    while i < array_len(s.wins) is
+        let w: Win = s.wins[i]
+        if w.ws == s.current_ws && !w.hidden && !w.minimized is
+            if w.fullscreen is
+                vcn::move_to(w.id, o.x, o.y)
+            else if w.maximized is
+                vcn::move_to(w.id, area.x, area.y)
+                vcn::resize(w.id, area.w, area.h)
+            else if w.floating && !w.pinned && w.fw > 0 is
+                vcn::move_to(w.id, w.fx, w.fy)
+                vcn::resize(w.id, w.fw, w.fh)
+            end
+        end
+        i += 1
+    end
+    s.dirty = true
+end
+
+;; ── lifecycle of windows ───────────────────────────────────────────────────────────────
+
+fn matches_pin(s: State, app_id: string) -> bool is
+    let mut i: int = 0
+    while i < array_len(s.pins) is
+        if s.pins[i].app_id == app_id && app_id != "" is return true end
+        i += 1
+    end
+    return false
+end
+
+pub fn add_window(s: State, id: int) is
+    if has(s, id) is return end
+    let app: string = vcn::app_id(id)
+    let o: vcn::OutGeo = primary_output()
+    let w: Win = Win {
+        id: id, ws: s.current_ws, title: vcn::title(id), app_id: app,
+        floating: false, minimized: false, maximized: false, fullscreen: false,
+        hidden: false, pinned: matches_pin(s, app),
+        fx: o.ax + o.aw / 4, fy: o.ay + o.ah / 4, fw: o.aw / 2, fh: o.ah / 2
+    }
+    s.wins.push(w)
+    relayout(s)
+    focus_window(s, id)
+end
+
+pub fn remove_window(s: State, id: int) is
+    let idx: int = index_of(s, id)
+    if idx < 0 is return end
+    let mut keep: [Win] = []
+    let mut i: int = 0
+    while i < array_len(s.wins) is
+        if i != idx is keep.push(s.wins[i]) end
+        i += 1
+    end
+    let ws: int = s.wins[idx].ws
+    s.wins = keep
+    if s.grab.win == id is s.grab.kind = 0 end
+    if s.focused == id is
+        s.focused = 0
+        i = array_len(s.wins) - 1
+        while i >= 0 is
+            if s.wins[i].ws == s.current_ws && !s.wins[i].minimized && !s.wins[i].hidden is
+                focus_window(s, s.wins[i].id)
+                break
+            end
+            i -= 1
+        end
+    end
+    relayout(s)
+end
+
+pub fn update_title(s: State, id: int) is
+    let idx: int = index_of(s, id)
+    if idx < 0 is return end
+    s.wins[idx].title = vcn::title(id)
+    s.wins[idx].app_id = vcn::app_id(id)
+    s.wins[idx].pinned = matches_pin(s, s.wins[idx].app_id)
+    s.dirty = true
+end
+
+;; ── focus ──────────────────────────────────────────────────────────────────────────────
+
+pub fn focus_window(s: State, id: int) is
+    let idx: int = index_of(s, id)
+    if idx < 0 is return end
+    let w: Win = s.wins[idx]
+    if w.ws != s.current_ws is switch_workspace(s, w.ws) end
+    if w.minimized is unminimize(s, id) end
+    s.focused = id
+    vcn::focus(id)
+    vcn::raise(id)
+    s.dirty = true
+end
+
+pub fn cycle_windows(s: State) is
+    let mut ids: [int] = []
+    let mut i: int = 0
+    while i < array_len(s.wins) is
+        let w: Win = s.wins[i]
+        if w.ws == s.current_ws && !w.minimized && !w.pinned is ids.push(w.id) end
+        i += 1
+    end
+    if array_len(ids) < 2 is return end
+    let mut pos: int = 0
+    i = 0
+    while i < array_len(ids) is
+        if ids[i] == s.focused is pos = i end
+        i += 1
+    end
+    focus_window(s, ids[(pos + 1) % array_len(ids)])
+end
+
+;; ── per-window operations (the *_by_id of the Rust API) ───────────────────────────────────
+
+pub fn close_window(s: State, id: int) is
+    if has(s, id) is vcn::close(id) end
+end
+
+pub fn minimize(s: State, id: int) is
+    let idx: int = index_of(s, id)
+    if idx < 0 is return end
+    s.wins[idx].minimized = true
+    vcn::set_minimized(id, true)
+    if s.focused == id is
+        s.focused = 0
+        cycle_after_minimize(s)
+    end
+    relayout(s)
+end
+
+fn cycle_after_minimize(s: State) is
+    let mut i: int = array_len(s.wins) - 1
+    while i >= 0 is
+        let w: Win = s.wins[i]
+        if w.ws == s.current_ws && !w.minimized && !w.pinned is
+            s.focused = w.id
+            vcn::focus(w.id)
+            return
+        end
+        i -= 1
+    end
+end
+
+pub fn unminimize(s: State, id: int) is
+    let idx: int = index_of(s, id)
+    if idx < 0 is return end
+    s.wins[idx].minimized = false
+    if s.wins[idx].ws == s.current_ws is vcn::set_minimized(id, false) end
+    relayout(s)
+end
+
+pub fn set_maximized(s: State, id: int, on: bool) is
+    let idx: int = index_of(s, id)
+    if idx < 0 is return end
+    s.wins[idx].maximized = on
+    vcn::set_maximized(id, on)
+    relayout(s)
+end
+
+pub fn set_fullscreen(s: State, id: int, on: bool) is
+    let idx: int = index_of(s, id)
+    if idx < 0 is return end
+    s.wins[idx].fullscreen = on
+    vcn::set_fullscreen(id, on)
+    if on is vcn::raise(id) end
+    relayout(s)
+end
+
+pub fn toggle_fullscreen(s: State, id: int) is
+    let idx: int = index_of(s, id)
+    if idx >= 0 is set_fullscreen(s, id, !s.wins[idx].fullscreen) end
+end
+
+pub fn toggle_floating(s: State, id: int) is
+    let idx: int = index_of(s, id)
+    if idx < 0 is return end
+    let w: Win = s.wins[idx]
+    if !w.floating is
+        ;; remember where the tiled window was so it does not jump when it starts floating
+        w.fx = vcn::win_x(id)
+        w.fy = vcn::win_y(id)
+        let cw: int = vcn::win_w(id)
+        let ch: int = vcn::win_h(id)
+        if cw > 0 is w.fw = cw end
+        if ch > 0 is w.fh = ch end
+    end
+    w.floating = !w.floating
+    relayout(s)
+end
+
+pub fn toggle_floating_on(s: State, id: int) is
+    let idx: int = index_of(s, id)
+    if idx >= 0 && !s.wins[idx].floating is toggle_floating(s, id) end
+end
+
+pub fn move_to_workspace(s: State, id: int, ws: int) is
+    let idx: int = index_of(s, id)
+    if idx < 0 || ws < 0 || ws >= s.ws_count is return end
+    s.wins[idx].ws = ws
+    if s.focused == id && ws != s.current_ws is
+        s.focused = 0
+        cycle_after_minimize(s)
+    end
+    relayout(s)
+end
+
+pub fn switch_workspace(s: State, ws: int) is
+    if ws < 0 || ws >= s.ws_count || ws == s.current_ws is return end
+    s.current_ws = ws
+    relayout(s)
+    s.focused = 0
+    let mut i: int = array_len(s.wins) - 1
+    while i >= 0 is
+        let w: Win = s.wins[i]
+        if w.ws == ws && !w.minimized && !w.pinned is
+            s.focused = w.id
+            vcn::focus(w.id)
+            vcn::raise(w.id)
+            break
+        end
+        i -= 1
+    end
+    s.dirty = true
+end
+
+pub fn set_tiling(s: State, ws: int, on: bool) is
+    if ws < 0 || ws >= array_len(s.ws_tiling) is return end
+    s.ws_tiling[ws] = on
+    relayout(s)
+end
+
+pub fn set_workspace_count(s: State, count: int) is
+    let mut n: int = count
+    if n < 1 is n = 1 end
+    if n > 32 is n = 32 end
+    while array_len(s.ws_tiling) < n is s.ws_tiling.push(s.cfg.default_tiling) end
+    s.ws_count = n
+    let mut i: int = 0
+    while i < array_len(s.wins) is
+        if s.wins[i].ws >= n is s.wins[i].ws = n - 1 end
+        i += 1
+    end
+    if s.current_ws >= n is s.current_ws = n - 1 end
+    relayout(s)
+end
+
+pub fn pin_surface(s: State, app_id: string, edge: int, thickness: int) is
+    let mut i: int = 0
+    while i < array_len(s.pins) is
+        if s.pins[i].app_id == app_id is
+            s.pins[i].edge = edge
+            s.pins[i].thickness = thickness
+            update_pins(s)
+            return
+        end
+        i += 1
+    end
+    s.pins.push(Pin { app_id: app_id, edge: edge, thickness: thickness })
+    update_pins(s)
+end
+
+fn update_pins(s: State) is
+    let mut i: int = 0
+    while i < array_len(s.wins) is
+        s.wins[i].pinned = matches_pin(s, s.wins[i].app_id)
+        i += 1
+    end
+    relayout(s)
+end
+
+;; ── summaries (shared by the hackerland and sde protocols) ───────────────────────────────────
+
+pub fn workspace_name(s: State, i: int) -> string is
+    if i < array_len(s.cfg.ws_names) && s.cfg.ws_names[i] != "" is return s.cfg.ws_names[i] end
+    return to_string(i + 1)
+end
+
+;; style: 0 = hackerland/penetration (is_* fields), 1 = sde (focused/minimized/maximized/floating)
+pub fn window_json(s: State, w: Win, style: int) -> string is
+    if style == 1 is
+        return json::obj([
+            json::kvi("id", w.id), json::kvs("title", w.title), json::kvs("app_id", w.app_id),
+            json::kvi("workspace", w.ws), json::kvb("focused", w.id == s.focused),
+            json::kvb("minimized", w.minimized), json::kvb("maximized", w.maximized),
+            json::kvb("floating", w.floating)
+        ])
+    end
+    return json::obj([
+        json::kvi("id", w.id), json::kvs("title", w.title), json::kvs("app_id", w.app_id),
+        json::kvi("workspace", w.ws), json::kvb("is_fullscreen", w.fullscreen),
+        json::kvb("is_minimized", w.minimized), json::kvb("is_floating", w.floating),
+        json::kvb("is_maximized", w.maximized), json::kvb("is_xwayland", false)
+    ])
+end
+
+pub fn windows_json(s: State, style: int) -> string is
+    let mut items: [string] = []
+    let mut i: int = 0
+    while i < array_len(s.wins) is
+        items.push(window_json(s, s.wins[i], style))
+        i += 1
+    end
+    return json::arr(items)
+end
+
+pub fn window_count(s: State, ws: int) -> int is
+    let mut n: int = 0
+    let mut i: int = 0
+    while i < array_len(s.wins) is
+        if s.wins[i].ws == ws is n += 1 end
+        i += 1
+    end
+    return n
+end
+
+;; `sde` = true gives the extern-protocol field names (name/tiling_enabled/active).
+pub fn workspaces_json(s: State, sde: bool) -> string is
+    let mut items: [string] = []
+    let mut i: int = 0
+    while i < s.ws_count is
+        let active: bool = i == s.current_ws
+        if sde is
+            items.push(json::obj([json::kvi("id", i), json::kvs("name", workspace_name(s, i)), json::kvi("window_count", window_count(s, i)), json::kvb("tiling_enabled", tiling_on(s, i)), json::kvb("active", active)]))
+        else is
+            items.push(json::obj([json::kvi("id", i), json::kvi("window_count", window_count(s, i)), json::kvb("is_tiling", tiling_on(s, i)), json::kvb("is_active", active)]))
+        end
+        i += 1
+    end
+    return json::arr(items)
+end
+
+pub fn outputs_json(sde: bool) -> string is
+    let outs: [int] = vcn::outputs()
+    let mut items: [string] = []
+    let mut i: int = 0
+    while i < array_len(outs) is
+        let o: vcn::OutGeo = vcn::output_geo(outs[i])
+        let primary: bool = i == 0
+        let scale: string = to_string(o.scale)
+        let mut p: string = "is_primary"
+        if sde is p = "primary" end
+        items.push(json::obj([json::kvs("name", o.name), json::kvi("width", o.w), json::kvi("height", o.h), json::kvi("refresh_mhz", o.refresh_mhz), json::kv("scale", scale), json::kvb(p, primary)]))
+        i += 1
+    end
+    return json::arr(items)
+end
