@@ -1,0 +1,71 @@
+using "2026"
+
+;; Numeric constants of the volcan event/handle model.
+;; volcan exports functions through its hlib C-ABI facade, but not its `const`s —
+;; so the values are mirrored here (source: volcan lib/events.hcs, keys.hcs, binds.hcs, surface.hcs).
+;; `tests/volcan_consts_test.h#` cross-checks the ones reachable through exported helpers.
+
+;; ── events (volcan::event_next) ────────────────────────────────────────────
+pub const EV_NONE: int = 0
+pub const EV_SURFACE_CREATED: int = 1
+pub const EV_SURFACE_DESTROYED: int = 2
+pub const EV_SURFACE_MAPPED: int = 3
+pub const EV_SURFACE_UNMAPPED: int = 4
+pub const EV_TOPLEVEL_TITLE: int = 5
+pub const EV_TOPLEVEL_APP_ID: int = 6
+pub const EV_MOVE_REQUEST: int = 7
+pub const EV_RESIZE_REQUEST: int = 8
+pub const EV_MAXIMIZE_REQUEST: int = 9
+pub const EV_UNMAXIMIZE_REQUEST: int = 10
+pub const EV_FULLSCREEN_REQUEST: int = 11
+pub const EV_UNFULLSCREEN_REQUEST: int = 12
+pub const EV_MINIMIZE_REQUEST: int = 13
+pub const EV_UNMINIMIZE_REQUEST: int = 14
+pub const EV_CLOSE_REQUEST: int = 15
+pub const EV_ACTIVATE_REQUEST: int = 16
+pub const EV_OUTPUT_PLUGGED: int = 20
+pub const EV_OUTPUT_UNPLUGGED: int = 21
+pub const EV_POINTER_MOVE: int = 30
+pub const EV_POINTER_BUTTON: int = 31
+pub const EV_KEY: int = 32
+pub const EV_POINTER_AXIS: int = 33
+pub const EV_ACTIVE_TOPLEVEL: int = 40
+pub const EV_SURFACE_ROLE: int = 50
+pub const EV_SWIPE_BEGIN: int = 80
+pub const EV_SWIPE_UPDATE: int = 81
+pub const EV_SWIPE_END: int = 82
+pub const EV_SESSION_LOCK_REQUEST: int = 95
+pub const EV_SESSION_LOCK_STATE: int = 96
+pub const EV_PROCESS_EXIT: int = 97
+
+;; ── surface roles ───────────────────────────────────────────────────────────
+pub const ROLE_TOPLEVEL: int = 5
+pub const ROLE_POPUP: int = 3
+pub const ROLE_LAYER: int = 7
+
+;; ── modifiers (mods_xkb / mod_from_name) ──────────────────────────────────────
+pub const MOD_SHIFT: int = 1
+pub const MOD_CTRL: int = 2
+pub const MOD_ALT: int = 4
+pub const MOD_SUPER: int = 8
+
+;; ── pointer buttons / resize edges ────────────────────────────────────────────
+pub const BTN_LEFT: int = 272
+pub const BTN_RIGHT: int = 273
+pub const EDGE_TOP: int = 1
+pub const EDGE_BOTTOM: int = 2
+pub const EDGE_LEFT: int = 4
+pub const EDGE_RIGHT: int = 8
+
+;; ── decoration modes ────────────────────────────────────────────────────────────
+pub const DECORATION_CLIENT: int = 0
+pub const DECORATION_SERVER: int = 1
+
+;; ── output transforms (volcan output_set_transform) ───────────────────────────
+pub const TRANSFORM_NORMAL: int = 0
+
+;; ── stack sides of the master/stack layout ────────────────────────────────────────
+pub const STACK_RIGHT: int = 0
+pub const STACK_LEFT: int = 1
+pub const STACK_BOTTOM: int = 2
+pub const STACK_TOP: int = 3
