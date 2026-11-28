@@ -1,0 +1,78 @@
+using "2026"
+
+;; Key-combo parsing + matcher — port of src/input/keybind.rs.
+;; A combo is "Super+Shift+Q": modifiers (any order, case-insensitive, aliases accepted) and
+;; one key name. The key NAME is kept as text; the evdev code is resolved by the caller through
+;; volcan::key_code (state.h#), so this module stays pure and testable.
+
+pub struct KeyCombo is
+    pub mods: int
+    pub key: string        ;; lower-case key name as written
+    pub ok: bool
+    pub error: string
+end
+
+fn bad(msg: string) -> KeyCombo is
+    return KeyCombo { mods: 0, key: "", ok: false, error: msg }
+end
+
+fn modifier_bit(name: string) -> int is
+    if name == "super" || name == "mod4" || name == "win" || name == "logo" || name == "cmd" is return 8 end
+    if name == "shift" is return 1 end
+    if name == "ctrl" || name == "control" is return 2 end
+    if name == "alt" || name == "mod1" || name == "meta" is return 4 end
+    return 0
+end
+
+pub fn parse_combo(raw: string) -> KeyCombo is
+    let s: string = string_lower(string_trim(raw))
+    if s == "" is return bad("empty key combo") end
+    let parts: [string] = string_split(s, "+")
+    let mut mods: int = 0
+    let mut i: int = 0
+    let last: int = array_len(parts) - 1
+    while i < last is
+        let p: string = string_trim(parts[i])
+        let bit: int = modifier_bit(p)
+        if p == "" is return bad("empty segment in '" + s + "'") end
+        if bit == 0 is return bad("unrecognized modifier '" + p + "' in '" + s + "'") end
+        mods = mods | bit
+        i += 1
+    end
+    let key: string = string_trim(parts[last])
+    if key == "" is return bad("missing key in '" + s + "'") end
+    return KeyCombo { mods: mods, key: key, ok: true, error: "" }
+end
+
+;; Parallel arrays: binding i = (mods[i], code[i]) -> action[i].
+pub struct Keybindings is
+    pub actions: [string]
+    pub mods: [int]
+    pub codes: [int]
+    pub names: [string]
+end
+
+pub fn empty() -> Keybindings is
+    return Keybindings { actions: [], mods: [], codes: [], names: [] }
+end
+
+pub fn add(kb: Keybindings, action: string, mods: int, code: int, name: string) is
+    kb.actions.push(action)
+    kb.mods.push(mods)
+    kb.codes.push(code)
+    kb.names.push(name)
+end
+
+;; Exact-modifier match, like the Rust matcher (Super+Shift+Q does not trigger Super+Q).
+pub fn action_for(kb: Keybindings, mods: int, code: int) -> string is
+    let mut i: int = 0
+    while i < array_len(kb.actions) is
+        if kb.codes[i] == code && kb.mods[i] == mods is return kb.actions[i] end
+        i += 1
+    end
+    return ""
+end
+
+pub fn len(kb: Keybindings) -> int is
+    return array_len(kb.actions)
+end
