@@ -1,0 +1,140 @@
+using "2026"
+use "std -> env" from "env"
+use "std -> conv" from "conv"
+mod consts
+mod json
+mod layout
+mod keybind
+mod config
+mod vcn
+mod state
+mod comp
+mod ipc
+
+;; hackeros-comp — HackerOS Wayland compositor, H# edition (Louvre via volcan).
+;;   hackeros-comp [--extern NAME] [--socket NAME] [--ipc PATH] [--no-xwayland] [--check-config] [--version] [--help]
+
+const VERSION: string = "0.2.0-h#"
+
+fn usage() is
+    write("hackeros-comp " + VERSION + "\n")
+    write("usage: hackeros-comp [--extern NAME] [--socket NAME] [--ipc PATH] [--no-xwayland] [--check-config]\n")
+end
+
+fn opt(args: [string], name: string, fallback: string) -> string is
+    let mut i: int = 0
+    while i < array_len(args) - 1 is
+        if args[i] == name is return args[i + 1] end
+        i += 1
+    end
+    return fallback
+end
+
+fn flag(args: [string], name: string) -> bool is
+    let mut i: int = 0
+    while i < array_len(args) is
+        if args[i] == name is return true end
+        i += 1
+    end
+    return false
+end
+
+fn apply_cfg(s: state::State) is
+    let c: config::Config = s.cfg
+    vcn::set_keymap(c.keyboard_layout, c.keyboard_variant, "")
+    vcn::set_repeat(c.repeat_rate, c.repeat_delay)
+    vcn::cursor_theme(c.cursor_theme)
+    if c.wallpaper != "" is vcn::wallpaper_set(c.wallpaper) end
+end
+
+fn run_autostart(s: state::State) is
+    let mut i: int = 0
+    while i < array_len(s.cfg.autostart) is
+        vcn::spawn(s.cfg.autostart[i])
+        i += 1
+    end
+end
+
+fn idle_tick(s: state::State) is
+    let secs: int = s.cfg.blank_after_secs
+    if secs <= 0 || vcn::idle_inhibited() is return end
+    let idle: int = vcn::clock_ms() - s.last_input_ms
+    let outs: [int] = vcn::outputs()
+    if !s.blank && idle > secs * 1000 is
+        s.blank = true
+        let mut i: int = 0
+        while i < array_len(outs) is
+            vcn::output_blank(outs[i], true)
+            i += 1
+        end
+    else if s.blank && idle <= secs * 1000 is
+        s.blank = false
+        let mut i: int = 0
+        while i < array_len(outs) is
+            vcn::output_blank(outs[i], false)
+            i += 1
+        end
+    end
+end
+
+fn main() is
+    let args: [string] = env::args()
+    if flag(args, "--help") || flag(args, "-h") is
+        usage()
+        return
+    end
+    if flag(args, "--version") || flag(args, "-V") is
+        write("hackeros-comp " + VERSION + "\n")
+        return
+    end
+    let extern_name: string = opt(args, "--extern", "")
+    let cfg: config::Config = config::load_for(extern_name)
+    let mut w: int = 0
+    while w < array_len(cfg.warnings) is
+        write("config: " + cfg.warnings[w] + "\n")
+        w += 1
+    end
+    if flag(args, "--check-config") is
+        write("config ok (" + to_string(array_len(cfg.kb_actions)) + " keybindings)\n")
+        return
+    end
+
+    let s: state::State = state::new_state(cfg, extern_name)
+    let socket: string = opt(args, "--socket", "hackeros-comp")
+    if !vcn::boot(socket) is
+        write("hackeros-comp: cannot start compositor: " + vcn::last_error() + "\n")
+        return
+    end
+    vcn::setenv("XDG_CURRENT_DESKTOP", "HackerOS")
+    vcn::setenv("XDG_SESSION_TYPE", "wayland")
+    let ipc_path: string = opt(args, "--ipc", "")
+    if ipc_path != "" is
+        if !vcn::ipc_listen(ipc_path) is write("hackeros-comp: ipc unavailable at " + ipc_path + "\n") end
+    end
+    apply_cfg(s)
+    if !flag(args, "--no-xwayland") is vcn::xwayland_start(":0", "xwayland-satellite") end
+    s.last_input_ms = vcn::clock_ms()
+    run_autostart(s)
+
+    while s.running && vcn::running() is
+        vcn::dispatch(16)
+        let mut n: int = 0
+        let mut e: vcn::Ev = vcn::next_event()
+        while e.kind != consts::EV_NONE && n < 256 is
+            comp::handle_event(s, e)
+            n += 1
+            e = vcn::next_event()
+        end
+        ipc::pump(s)
+        if s.reload_requested is
+            s.reload_requested = false
+            comp::reload(s)
+            apply_cfg(s)
+        end
+        idle_tick(s)
+        ipc::publish_if_dirty(s)
+    end
+    ipc::announce_shutdown()
+    vcn::stop()
+    vcn::destroy()
+end
