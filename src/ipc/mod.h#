@@ -1,0 +1,207 @@
+using "2026"
+use "std -> conv" from "conv"
+mod json
+mod vcn
+mod state
+mod comp
+
+;; IPC multiplexer. volcan gives ONE line socket; two dialects share it, told apart by the first byte:
+;;   '{'  → sde JSON   {"cmd":"get_windows"} → {"ok":true,"data":…}
+;;   else → hackerland text   `get-windows`, `workspace 2`, `close 17`, … → plain reply (JSON for queries)
+;; `subscribe` makes the connection receive a state line on every window/workspace change.
+
+fn style_of(s: state::State) -> int is
+    if s.extern_name == "penetration-mode" is return 0 end
+    return 1
+end
+
+;; sde wire format (see hacker-mode/src/protocol.rs of the original):
+;;   → {"id":N,"method":"focus_window","params":{"id":42}}
+;;   ← {"id":N,"status":"ok","result":{"kind":"windows","items":[…]}}  |  {"id":N,"status":"err","message":"…"}
+;;   push (after "subscribe"): {"event":"windows","data":[…]}  {"event":"workspaces","data":[…]}
+;; Query results use `items` (an internally tagged serde newtype around a Vec cannot be serialised as-is).
+fn okr(id: int, kind: string, items: string) -> string is
+    let mut r: string = json::obj([json::kvs("kind", kind)])
+    if items != "" is r = json::obj([json::kvs("kind", kind), json::kv("items", items)]) end
+    return json::obj([json::kvi("id", id), json::kvs("status", "ok"), json::kv("result", r)])
+end
+
+fn errr(id: int, msg: string) -> string is
+    return json::obj([json::kvi("id", id), json::kvs("status", "err"), json::kvs("message", msg)])
+end
+
+fn snapshot(s: state::State) -> string is
+    return json::obj([
+        json::kv("workspaces", state::workspaces_json(s, true)),
+        json::kv("windows", state::windows_json(s, style_of(s))),
+        json::kvi("focused", s.focused), json::kvi("current_workspace", s.current_ws)
+    ])
+end
+
+fn handle_json(s: state::State, line: string) -> string is
+    if !json::valid(line) is return errr(0, "malformed json") end
+    let v: json::JVal = json::parse(line)
+    let id: int = json::as_int(json::get(v, "id"), 0)
+    let method: string = json::as_str(json::get(v, "method"), "")
+    let p: json::JVal = json::get(v, "params")
+    let wid: int = json::as_int(json::get(p, "id"), -1)
+    if method == "ping" is return okr(id, "pong", "") end
+    if method == "list_windows" is return okr(id, "windows", state::windows_json(s, style_of(s))) end
+    if method == "list_workspaces" is return okr(id, "workspaces", state::workspaces_json(s, true)) end
+    if method == "list_outputs" is return okr(id, "outputs", state::outputs_json(true)) end
+    if method == "subscribe" is
+        vcn::ipc_subscribe()
+        return okr(id, "none", "")
+    end
+    if method == "launch_app" is
+        let mut cmdline: string = json::as_str(json::get(p, "command"), "")
+        if cmdline == "" is return errr(id, "launch_app needs a command") end
+        let args: json::JVal = json::get(p, "args")
+        let mut i: int = 0
+        while i < array_len(args.vals) is
+            cmdline = cmdline + " " + json::as_str(args.vals[i], "")
+            i += 1
+        end
+        vcn::spawn(cmdline)
+    else if method == "set_wallpaper" is
+        if !vcn::wallpaper_set(json::as_str(json::get(p, "path"), "")) is return errr(id, "cannot set wallpaper") end
+    else if method == "focus_window" || method == "close_window" || method == "minimize_window" || method == "unminimize_window" || method == "maximize_window" || method == "toggle_floating_window" is
+        if !state::has(s, wid) is return errr(id, "no such window " + to_string(wid)) end
+        if method == "focus_window" is state::focus_window(s, wid)
+        else if method == "close_window" is state::close_window(s, wid)
+        else if method == "minimize_window" is state::minimize(s, wid)
+        else if method == "unminimize_window" is state::unminimize(s, wid)
+        else if method == "maximize_window" is state::set_maximized(s, wid, json::as_bool(json::get(p, "maximized"), true))
+        else is state::toggle_floating(s, wid) end
+    else if method == "switch_workspace" is
+        if wid < 0 || wid >= s.ws_count is return errr(id, "no such workspace") end
+        state::switch_workspace(s, wid)
+    else if method == "move_window_to_workspace" is
+        let ws: int = json::as_int(json::get(p, "workspace"), -1)
+        if !state::has(s, wid) || ws < 0 || ws >= s.ws_count is return errr(id, "bad window or workspace") end
+        state::move_to_workspace(s, wid, ws)
+    else if method == "set_tiling" is
+        state::set_tiling(s, json::as_int(json::get(p, "workspace"), -1), json::as_bool(json::get(p, "enabled"), true))
+    else if method == "pin_surface" is
+        let mut edge: int = 0
+        if json::as_str(json::get(p, "edge"), "top") == "bottom" is edge = 1 end
+        state::pin_surface(s, json::as_str(json::get(p, "app_id"), ""), edge, json::as_int(json::get(p, "thickness_px"), 32))
+    else if method == "reload_config" is s.reload_requested = true
+    else if method == "shutdown" is s.running = false
+    else is return errr(id, "unknown method `" + method + "`") end
+    return okr(id, "none", "")
+end
+
+fn nth(parts: [string], i: int) -> string is
+    if i < array_len(parts) is return parts[i] end
+    return ""
+end
+
+fn num(t: string) -> int is
+    if t == "" is return 0 end
+    return conv::str_to_int(t)
+end
+
+fn on_off(t: string, fallback: bool) -> bool is
+    if t == "on" || t == "true" || t == "1" is return true end
+    if t == "off" || t == "false" || t == "0" is return false end
+    return fallback
+end
+
+fn is_num(t: string) -> bool is
+    if t == "" is return false end
+    let mut i: int = 0
+    while i < str_len(t) is
+        let c: string = str_sub(t, i, i + 1)
+        if c < "0" || c > "9" is return false end
+        i += 1
+    end
+    return true
+end
+
+fn dispatch(s: state::State, parts: [string]) -> string is
+    let action: string = nth(parts, 1)
+    if action == "" is return "error: `dispatch` requires an action, e.g. `dispatch focuswindow 42`" end
+    let p1: string = nth(parts, 2)
+    let p2: string = nth(parts, 3)
+    let needs_id: bool = action == "focuswindow" || action == "closewindow" || action == "minimizewindow" || action == "unminimizewindow" || action == "maximizewindow" || action == "togglefloating" || action == "workspace" || action == "movetoworkspace" || action == "settiling"
+    if needs_id && !is_num(p1) is return "error: usage: dispatch " + action + " <id>" end
+    let id: int = num(p1)
+    if action == "focuswindow" is
+        if !state::has(s, id) is return "error: no such window " + p1 end
+        state::focus_window(s, id)
+    else if action == "closewindow" is state::close_window(s, id)
+    else if action == "minimizewindow" is state::minimize(s, id)
+    else if action == "unminimizewindow" is state::unminimize(s, id)
+    else if action == "maximizewindow" is state::set_maximized(s, id, on_off(p2, true))
+    else if action == "togglefloating" is state::toggle_floating(s, id)
+    else if action == "workspace" is state::switch_workspace(s, id)
+    else if action == "movetoworkspace" is
+        if !is_num(p2) is return "error: usage: dispatch movetoworkspace <id> <workspace>" end
+        state::move_to_workspace(s, id, num(p2))
+    else if action == "settiling" is state::set_tiling(s, id, on_off(p2, true))
+    else if action == "setwallpaper" is
+        if p1 == "" is return "error: usage: dispatch setwallpaper <path>" end
+        if !vcn::wallpaper_set(p1) is return "error: cannot set wallpaper " + p1 end
+    else if action == "launch" is
+        if p1 == "" is return "error: usage: dispatch launch <command> [args...]" end
+        let mut cmdline: string = p1
+        let mut i: int = 3
+        while i < array_len(parts) is
+            cmdline = cmdline + " " + parts[i]
+            i += 1
+        end
+        vcn::spawn(cmdline)
+    else if action == "reload" is s.reload_requested = true
+    else if action == "exit" is s.running = false
+    else is return "error: unknown dispatch action `" + action + "`" end
+    return "ok"
+end
+
+;; hackerland dialect: ping | windows | workspaces | outputs | dispatch <action> [args...]
+;; (`subscribe` is an addition of the H# edition; the old verbs of the first H# draft still work).
+fn handle_text(s: state::State, line: string) -> string is
+    let parts: [string] = line.split(" ")
+    let cmd: string = nth(parts, 0)
+    if cmd == "ping" is return "pong" end
+    if cmd == "windows" is return state::windows_json(s, 0) end
+    if cmd == "workspaces" is return state::workspaces_json(s, false) end
+    if cmd == "outputs" is return state::outputs_json(false) end
+    if cmd == "dispatch" is return dispatch(s, parts) end
+    if cmd == "subscribe" is
+        vcn::ipc_subscribe()
+        return "subscribed"
+    end
+    return "error: unknown command `" + cmd + "` (expected: ping, windows, workspaces, outputs, dispatch <action> [args...])"
+end
+
+pub fn handle_line(s: state::State, line: string) -> string is
+    let t: string = line.trim()
+    if t == "" is return "" end
+    if t.starts_with("{") is return handle_json(s, t) end
+    return handle_text(s, t)
+end
+
+;; Drain pending requests from volcan's IPC queue.
+pub fn pump(s: state::State) is
+    let mut guard: int = 0
+    while guard < 64 && vcn::ipc_poll() is
+        let reply: string = handle_line(s, vcn::ipc_line())
+        vcn::ipc_reply(reply)
+        guard += 1
+    end
+end
+
+;; Push a snapshot to subscribers when something changed.
+pub fn publish_if_dirty(s: state::State) is
+    if !s.dirty is return end
+    s.dirty = false
+    if vcn::ipc_subscribers() > 0 is
+        vcn::ipc_publish(json::obj([json::kvs("event", "windows"), json::kv("data", state::windows_json(s, style_of(s)))]))
+        vcn::ipc_publish(json::obj([json::kvs("event", "workspaces"), json::kv("data", state::workspaces_json(s, true))]))
+    end
+end
+
+pub fn announce_shutdown() is
+    if vcn::ipc_subscribers() > 0 is vcn::ipc_publish(json::obj([json::kvs("event", "compositor_shutting_down")])) end
+end
