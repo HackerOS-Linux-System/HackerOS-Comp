@@ -1,0 +1,38 @@
+using "2026"
+
+;; Client side of the hackerland text protocol (port of wm/src/protocol.rs).
+;; Pure string building/parsing — transport (unix socket) is done by the caller / `hackerland-cli`.
+
+pub const DISPATCH_ACTIONS: [string] = [
+    "focuswindow <id>", "closewindow <id>", "minimizewindow <id>", "unminimizewindow <id>",
+    "maximizewindow <id> [on|off]", "togglefloating <id>", "workspace <id>",
+    "movetoworkspace <id> <workspace>", "settiling <workspace> <on|off>",
+    "setwallpaper <path>", "launch <command> [args...]", "reload", "exit"
+]
+
+pub fn socket_path(runtime_dir: string) -> string is
+    return runtime_dir + "/hackerland.sock"
+end
+
+;; Validates one request line the same way the server does. Returns "" when fine, else the error.
+pub fn validate(line: string) -> string is
+    let parts: [string] = line.trim().split(" ")
+    if array_len(parts) == 0 || parts[0] == "" is return "empty command" end
+    let c: string = parts[0]
+    if c == "ping" || c == "windows" || c == "workspaces" || c == "outputs" is return "" end
+    if c == "dispatch" is
+        if array_len(parts) < 2 || parts[1] == "" is return "`dispatch` requires an action, e.g. `dispatch focuswindow 42`" end
+        return ""
+    end
+    return "unknown command `" + c + "` (expected: ping, windows, workspaces, outputs, dispatch <action> [args...])"
+end
+
+pub fn dispatch_line(action: string, args: [string]) -> string is
+    let mut out: string = "dispatch " + action
+    let mut i: int = 0
+    while i < array_len(args) is
+        out = out + " " + args[i]
+        i += 1
+    end
+    return out
+end
