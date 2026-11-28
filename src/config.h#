@@ -1,0 +1,228 @@
+using "2026"
+use "bit -> hk-parser" from "hkp"
+use "std -> conv" from "conv"
+use "std -> env" from "env"
+use "std -> fs" from "fs"
+
+;; ~/.config/HackerOS-Comp/config.hk — port of src/config.rs.
+;; Parsing is delegated to the hk-parser hlib (same grammar as every other HackerOS tool).
+;; Contract preserved: a missing/malformed file or field NEVER aborts startup, it falls back
+;; to defaults per field.
+
+pub struct Config is
+    pub gaps_px: int
+    pub border_px: int
+    pub focus_follows_mouse: bool
+    pub default_tiling: bool
+    pub master_ratio: f64          ;; new: [tiling]
+    pub stack_side: int            ;; new: [tiling] 0 right, 1 left, 2 bottom, 3 top
+    pub wallpaper: string          ;; "" = none
+    pub active_border_color: string
+    pub inactive_border_color: string
+    pub cursor_theme: string
+    pub cursor_size: int
+    pub keyboard_layout: string
+    pub keyboard_variant: string
+    pub repeat_rate: int
+    pub repeat_delay: int
+    pub natural_scroll: bool
+    pub tap_to_click: bool
+    pub mouse_sensitivity: f64
+    pub ws_count: int
+    pub ws_names: [string]
+    pub kb_actions: [string]
+    pub kb_combos: [string]
+    pub autostart: [string]
+    pub blank_after_secs: int      ;; new: [idle] 0 = never
+    pub warnings: [string]
+end
+
+pub fn default_config() -> Config is
+    let mut c: Config = Config {
+        gaps_px: 8, border_px: 2, focus_follows_mouse: false, default_tiling: true,
+        master_ratio: 0.55, stack_side: 0,
+        wallpaper: "", active_border_color: "#3b82f6", inactive_border_color: "#334155",
+        cursor_theme: "default", cursor_size: 24,
+        keyboard_layout: "us", keyboard_variant: "", repeat_rate: 25, repeat_delay: 600,
+        natural_scroll: false, tap_to_click: true, mouse_sensitivity: 0.0,
+        ws_count: 5, ws_names: [], kb_actions: [], kb_combos: [], autostart: [],
+        blank_after_secs: 0, warnings: []
+    }
+    set_binding(c, "close_window", "Super+Q")
+    set_binding(c, "toggle_fullscreen", "Super+F")
+    set_binding(c, "toggle_floating", "Super+Space")
+    set_binding(c, "cycle_windows", "Super+Tab")
+    set_binding(c, "launch_terminal", "Super+Return")
+    let mut n: int = 1
+    while n <= 5 is
+        set_binding(c, "workspace_" + to_string(n), "Super+" + to_string(n))
+        n += 1
+    end
+    return c
+end
+
+pub fn set_binding(c: Config, action: string, combo: string) is
+    let mut i: int = 0
+    while i < array_len(c.kb_actions) is
+        if c.kb_actions[i] == action is
+            c.kb_combos[i] = combo
+            return
+        end
+        i += 1
+    end
+    c.kb_actions.push(action)
+    c.kb_combos.push(combo)
+end
+
+;; `config.hk` or `config-<name>.hk` for an `--extern <name>` session.
+pub fn config_path_for(extern_name: string) -> string is
+    let mut file: string = "config.hk"
+    if extern_name != "" is file = "config-" + extern_name + ".hk" end
+    let xdg: string = env::get_or("XDG_CONFIG_HOME", "")
+    let mut dir: string = xdg
+    if dir == "" is dir = env::get_or("HOME", ".") + "/.config" end
+    return dir + "/HackerOS-Comp/" + file
+end
+
+fn num_or(h: hkp::HkConfig, key: string, fallback: int) -> int is
+    if h.has(key) && h.type_of(key) == "number" is return h.get_int(key) end
+    return fallback
+end
+
+fn bool_or(h: hkp::HkConfig, key: string, fallback: bool) -> bool is
+    if h.has(key) && h.type_of(key) == "bool" is return h.get_bool(key) end
+    return fallback
+end
+
+fn str_or(h: hkp::HkConfig, key: string, fallback: string) -> string is
+    if h.has(key) && h.type_of(key) == "string" is return h.get(key) end
+    return fallback
+end
+
+;; Applies a parsed document over `base`.
+pub fn apply(base: Config, h: hkp::HkConfig) -> Config is
+    let c: Config = base
+    c.gaps_px = num_or(h, "general.gaps_px", c.gaps_px)
+    c.border_px = num_or(h, "general.border_px", c.border_px)
+    c.focus_follows_mouse = bool_or(h, "general.focus_follows_mouse", c.focus_follows_mouse)
+    c.default_tiling = bool_or(h, "general.default_tiling", c.default_tiling)
+    if h.has("tiling.master_ratio") && h.type_of("tiling.master_ratio") == "number" is
+        c.master_ratio = h.get_number("tiling.master_ratio")
+    end
+    let side: string = string_lower(str_or(h, "tiling.stack_side", ""))
+    if side == "right" is c.stack_side = 0 end
+    if side == "left" is c.stack_side = 1 end
+    if side == "bottom" is c.stack_side = 2 end
+    if side == "top" is c.stack_side = 3 end
+    c.wallpaper = str_or(h, "appearance.wallpaper", c.wallpaper)
+    c.active_border_color = str_or(h, "appearance.active_border_color", c.active_border_color)
+    c.inactive_border_color = str_or(h, "appearance.inactive_border_color", c.inactive_border_color)
+    c.cursor_theme = str_or(h, "appearance.cursor_theme", c.cursor_theme)
+    c.cursor_size = num_or(h, "appearance.cursor_size", c.cursor_size)
+    c.keyboard_layout = str_or(h, "input.keyboard_layout", c.keyboard_layout)
+    c.keyboard_variant = str_or(h, "input.keyboard_variant", c.keyboard_variant)
+    c.repeat_rate = num_or(h, "input.repeat_rate", c.repeat_rate)
+    c.repeat_delay = num_or(h, "input.repeat_delay", c.repeat_delay)
+    c.natural_scroll = bool_or(h, "input.natural_scroll", c.natural_scroll)
+    c.tap_to_click = bool_or(h, "input.tap_to_click", c.tap_to_click)
+    if h.has("input.mouse_sensitivity") && h.type_of("input.mouse_sensitivity") == "number" is
+        c.mouse_sensitivity = h.get_number("input.mouse_sensitivity")
+    end
+    let mut n: int = num_or(h, "workspaces.count", c.ws_count)
+    if n < 1 is n = 1 end
+    c.ws_count = n
+    if h.array_len("workspaces.names") > 0 is c.ws_names = h.array("workspaces.names") end
+    c.blank_after_secs = num_or(h, "idle.blank_after_secs", c.blank_after_secs)
+    let actions: [string] = h.keys("keybindings")
+    let mut i: int = 0
+    while i < array_len(actions) is
+        let v: string = h.get("keybindings." + actions[i])
+        if v != "" is set_binding(c, actions[i], v) end
+        i += 1
+    end
+    if h.array_len("autostart.commands") > 0 is c.autostart = h.array("autostart.commands") end
+    return c
+end
+
+;; Loads the config for the session. Never fails: warnings are collected in `Config.warnings`.
+pub fn load_for(extern_name: string) -> Config is
+    let c: Config = default_config()
+    let mut path: string = config_path_for(extern_name)
+    if !fs::exists(path) is
+        let sys: string = "/etc/xdg/HackerOS-Comp/" + file_name_of(extern_name)
+        if fs::exists(sys) is
+            path = sys
+        else is
+            c.warnings.push("no config found at " + path + " (or /etc/xdg) — using built-in defaults")
+            return c
+        end
+    end
+    let h: hkp::HkConfig = hkp::parse_file(path)
+    if !h.is_valid() is
+        c.warnings.push("failed to parse " + path + ": " + hkp::last_error() + " — falling back to defaults")
+        return c
+    end
+    if !h.resolve() is
+        c.warnings.push("interpolation error in " + path + ": " + hkp::last_error())
+    end
+    return apply(c, h)
+end
+
+fn file_name_of(extern_name: string) -> string is
+    if extern_name != "" is return "config-" + extern_name + ".hk" end
+    return "config.hk"
+end
+
+fn q(s: string) -> string is
+    return "\"" + string_replace(s, "\"", "\\\"") + "\""
+end
+
+fn b(v: bool) -> string is
+    if v is return "true" end
+    return "false"
+end
+
+;; Serialises to .hk text (same layout as docs/config.hk.example).
+pub fn to_hk(c: Config) -> string is
+    let mut o: string = "! HackerOS-Comp config (written by hackeros-comp)\n\n"
+    o = o + "[general]\n-> gaps_px => " + to_string(c.gaps_px) + "\n-> border_px => " + to_string(c.border_px) + "\n"
+    o = o + "-> focus_follows_mouse => " + b(c.focus_follows_mouse) + "\n-> default_tiling => " + b(c.default_tiling) + "\n\n"
+    let sides: [string] = ["right", "left", "bottom", "top"]
+    o = o + "[tiling]\n-> master_ratio => " + to_string(c.master_ratio) + "\n-> stack_side => " + sides[c.stack_side] + "\n\n"
+    o = o + "[appearance]\n"
+    if c.wallpaper != "" is o = o + "-> wallpaper => " + c.wallpaper + "\n" end
+    o = o + "-> active_border_color => " + q(c.active_border_color) + "\n-> inactive_border_color => " + q(c.inactive_border_color) + "\n"
+    o = o + "-> cursor_theme => " + c.cursor_theme + "\n-> cursor_size => " + to_string(c.cursor_size) + "\n\n"
+    o = o + "[input]\n-> keyboard_layout => " + c.keyboard_layout + "\n-> keyboard_variant => " + q(c.keyboard_variant) + "\n"
+    o = o + "-> repeat_rate => " + to_string(c.repeat_rate) + "\n-> repeat_delay => " + to_string(c.repeat_delay) + "\n"
+    o = o + "-> natural_scroll => " + b(c.natural_scroll) + "\n-> tap_to_click => " + b(c.tap_to_click) + "\n"
+    o = o + "-> mouse_sensitivity => " + to_string(c.mouse_sensitivity) + "\n\n"
+    o = o + "[workspaces]\n-> count => " + to_string(c.ws_count) + "\n"
+    if array_len(c.ws_names) > 0 is o = o + "-> names => " + str_list(c.ws_names) + "\n" end
+    o = o + "\n[idle]\n-> blank_after_secs => " + to_string(c.blank_after_secs) + "\n\n[keybindings]\n"
+    let mut i: int = 0
+    while i < array_len(c.kb_actions) is
+        o = o + "-> " + c.kb_actions[i] + " => " + c.kb_combos[i] + "\n"
+        i += 1
+    end
+    o = o + "\n[autostart]\n-> commands => " + str_list(c.autostart) + "\n"
+    return o
+end
+
+fn str_list(items: [string]) -> string is
+    let mut o: string = "["
+    let mut i: int = 0
+    while i < array_len(items) is
+        if i > 0 is o = o + ", " end
+        o = o + q(items[i])
+        i += 1
+    end
+    return o + "]"
+end
+
+pub fn save_for(extern_name: string, c: Config) -> bool is
+    let path: string = config_path_for(extern_name)
+    let dir: string = string_slice(path, 0, string_len(path) - string_len(file_name_of(extern_name)))
+    fs::mkdir(dir)
+    return fs::write(path, to_hk(c))
+end
