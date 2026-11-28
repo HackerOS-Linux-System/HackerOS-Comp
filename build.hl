@@ -1,6 +1,3 @@
-// cargo
-// rustc
+|| H#
 
-> cargo build --release
-;; install mising
-;; > sudo apt install libudev-dev libseat-dev libinput-dev libgbm-dev libpixman-1-dev libxkbcommon-dev
+> bit build --release
