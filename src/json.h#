@@ -1,0 +1,279 @@
+using "2026"
+use "std -> conv" from "conv"
+
+;; Minimal JSON reader/writer for the IPC wire protocols (sde / shell).
+;; Kinds: 0 null, 1 bool, 2 number, 3 string, 4 array, 5 object.
+
+pub struct JVal is
+    pub kind: int
+    pub s: string
+    pub n: int
+    pub b: bool
+    pub keys: [string]
+    pub vals: [JVal]
+end
+
+pub fn jnull() -> JVal is
+    return JVal { kind: 0, s: "", n: 0, b: false, keys: [], vals: [] }
+end
+
+pub struct Cursor is
+    pub text: string
+    pub pos: int
+    pub ok: bool
+end
+
+fn skip_ws(c: Cursor) is
+    while c.pos < string_len(c.text) is
+        let ch: string = string_at(c.text, c.pos)
+        if ch == " " || ch == "\n" || ch == "\t" || ch == "\r" is
+            c.pos += 1
+        else is
+            return
+        end
+    end
+end
+
+fn parse_string(c: Cursor) -> string is
+    c.pos += 1
+    let mut out: string = ""
+    while c.pos < string_len(c.text) is
+        let ch: string = string_at(c.text, c.pos)
+        if ch == "\"" is
+            c.pos += 1
+            return out
+        end
+        if ch == "\\" is
+            c.pos += 1
+            let e: string = string_at(c.text, c.pos)
+            if e == "n" is out = out + "\n"
+            else if e == "t" is out = out + "\t"
+            else if e == "r" is out = out + "\r"
+            else if e == "u" is
+                let code: int = conv::hex_to_int(string_slice(c.text, c.pos + 1, c.pos + 5))
+                if code < 128 is out = out + conv::int_to_char(code) else is out = out + "?" end
+                c.pos += 4
+            else is out = out + e end
+        else is
+            out = out + ch
+        end
+        c.pos += 1
+    end
+    c.ok = false
+    return out
+end
+
+fn parse_value(c: Cursor, depth: int) -> JVal is
+    skip_ws(c)
+    let mut v: JVal = jnull()
+    if depth > 32 || c.pos >= string_len(c.text) is
+        c.ok = false
+        return v
+    end
+    let ch: string = string_at(c.text, c.pos)
+    if ch == "{" is
+        v.kind = 5
+        c.pos += 1
+        skip_ws(c)
+        if string_at(c.text, c.pos) == "}" is
+            c.pos += 1
+            return v
+        end
+        while c.ok is
+            skip_ws(c)
+            if string_at(c.text, c.pos) != "\"" is
+                c.ok = false
+                return v
+            end
+            let k: string = parse_string(c)
+            skip_ws(c)
+            if string_at(c.text, c.pos) != ":" is
+                c.ok = false
+                return v
+            end
+            c.pos += 1
+            let item: JVal = parse_value(c, depth + 1)
+            v.keys.push(k)
+            v.vals.push(item)
+            skip_ws(c)
+            let d: string = string_at(c.text, c.pos)
+            c.pos += 1
+            if d == "}" is return v end
+            if d != "," is
+                c.ok = false
+                return v
+            end
+        end
+        return v
+    end
+    if ch == "[" is
+        v.kind = 4
+        c.pos += 1
+        skip_ws(c)
+        if string_at(c.text, c.pos) == "]" is
+            c.pos += 1
+            return v
+        end
+        while c.ok is
+            let item: JVal = parse_value(c, depth + 1)
+            v.vals.push(item)
+            skip_ws(c)
+            let d: string = string_at(c.text, c.pos)
+            c.pos += 1
+            if d == "]" is return v end
+            if d != "," is
+                c.ok = false
+                return v
+            end
+        end
+        return v
+    end
+    if ch == "\"" is
+        v.kind = 3
+        v.s = parse_string(c)
+        return v
+    end
+    if string_slice(c.text, c.pos, c.pos + 4) == "true" is
+        v.kind = 1
+        v.b = true
+        c.pos += 4
+        return v
+    end
+    if string_slice(c.text, c.pos, c.pos + 5) == "false" is
+        v.kind = 1
+        c.pos += 5
+        return v
+    end
+    if string_slice(c.text, c.pos, c.pos + 4) == "null" is
+        c.pos += 4
+        return v
+    end
+    let start: int = c.pos
+    while c.pos < string_len(c.text) is
+        let d: string = string_at(c.text, c.pos)
+        if d == "," || d == "}" || d == "]" || d == " " || d == "\n" is
+            break
+        end
+        c.pos += 1
+    end
+    let num: string = string_slice(c.text, start, c.pos)
+    if num == "" is
+        c.ok = false
+        return v
+    end
+    v.kind = 2
+    v.s = num
+    let dot: int = index_of_char(num, ".")
+    if dot >= 0 is v.n = str_to_int(string_slice(num, 0, dot)) else is v.n = str_to_int(num) end
+    return v
+end
+
+fn index_of_char(s: string, ch: string) -> int is
+    let mut i: int = 0
+    while i < string_len(s) is
+        if string_at(s, i) == ch is return i end
+        i += 1
+    end
+    return -1
+end
+
+;; Parses `text`; `ok` is false for malformed input (result is then jnull()).
+pub fn parse(text: string) -> JVal is
+    let c: Cursor = Cursor { text: text, pos: 0, ok: true }
+    let v: JVal = parse_value(c, 0)
+    skip_ws(c)
+    if !c.ok || c.pos < string_len(c.text) is return jnull() end
+    return v
+end
+
+pub fn valid(text: string) -> bool is
+    let c: Cursor = Cursor { text: text, pos: 0, ok: true }
+    let v: JVal = parse_value(c, 0)
+    skip_ws(c)
+    return c.ok && c.pos >= string_len(c.text) && v.kind != 0
+end
+
+pub fn get(v: JVal, key: string) -> JVal is
+    if v.kind != 5 is return jnull() end
+    let mut i: int = 0
+    while i < array_len(v.keys) is
+        if v.keys[i] == key is return v.vals[i] end
+        i += 1
+    end
+    return jnull()
+end
+
+pub fn has(v: JVal, key: string) -> bool is
+    if v.kind != 5 is return false end
+    let mut i: int = 0
+    while i < array_len(v.keys) is
+        if v.keys[i] == key is return true end
+        i += 1
+    end
+    return false
+end
+
+pub fn as_str(v: JVal, fallback: string) -> string is
+    if v.kind == 3 || v.kind == 2 is return v.s end
+    return fallback
+end
+
+pub fn as_int(v: JVal, fallback: int) -> int is
+    if v.kind == 2 is return v.n end
+    return fallback
+end
+
+pub fn as_bool(v: JVal, fallback: bool) -> bool is
+    if v.kind == 1 is return v.b end
+    return fallback
+end
+
+;; ── writer ────────────────────────────────────────────────────────────────────────
+
+pub fn quote(s: string) -> string is
+    let mut o: string = string_replace(s, "\\", "\\\\")
+    o = string_replace(o, "\"", "\\\"")
+    o = string_replace(o, "\n", "\\n")
+    o = string_replace(o, "\r", "\\r")
+    o = string_replace(o, "\t", "\\t")
+    return "\"" + o + "\""
+end
+
+pub fn kv(key: string, raw: string) -> string is
+    return quote(key) + ":" + raw
+end
+
+pub fn kvs(key: string, s: string) -> string is
+    return quote(key) + ":" + quote(s)
+end
+
+pub fn kvi(key: string, n: int) -> string is
+    return quote(key) + ":" + to_string(n)
+end
+
+pub fn kvb(key: string, b: bool) -> string is
+    if b is return quote(key) + ":true" end
+    return quote(key) + ":false"
+end
+
+pub fn obj(fields: [string]) -> string is
+    let mut o: string = "{"
+    let mut i: int = 0
+    while i < array_len(fields) is
+        if i > 0 is o = o + "," end
+        o = o + fields[i]
+        i += 1
+    end
+    return o + "}"
+end
+
+pub fn arr(items: [string]) -> string is
+    let mut o: string = "["
+    let mut i: int = 0
+    while i < array_len(items) is
+        if i > 0 is o = o + "," end
+        o = o + items[i]
+        i += 1
+    end
+    return o + "]"
+end
