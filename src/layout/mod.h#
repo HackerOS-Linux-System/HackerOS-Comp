@@ -1,0 +1,135 @@
+using "2026"
+use "std -> conv" from "conv"
+
+;; Master/stack tiling geometry — port of src/layout/mod.rs. Pure functions, no volcan calls.
+
+pub struct Rect is
+    pub x: int
+    pub y: int
+    pub w: int
+    pub h: int
+end
+
+pub struct TilingConfig is
+    pub master_ratio: f64
+    pub gaps_px: int
+    pub stack_side: int      ;; STACK_RIGHT | STACK_LEFT | STACK_BOTTOM | STACK_TOP (consts.h#)
+end
+
+pub fn rect(x: int, y: int, w: int, h: int) -> Rect is
+    return Rect { x: x, y: y, w: w, h: h }
+end
+
+pub fn default_tiling() -> TilingConfig is
+    return TilingConfig { master_ratio: 0.55, gaps_px: 8, stack_side: 0 }
+end
+
+fn imax(a: int, b: int) -> int is
+    if a > b is return a end
+    return b
+end
+
+fn imin(a: int, b: int) -> int is
+    if a < b is return a end
+    return b
+end
+
+;; Rust's f64::round for non-negative values.
+fn round_nonneg(v: f64) -> int is
+    if v < 0.0 is return 0 end
+    return conv::float_to_int(v + 0.5)
+end
+
+fn inset(r: Rect, amount: int) -> Rect is
+    let w: int = imax(r.w - amount * 2, 0)
+    let h: int = imax(r.h - amount * 2, 0)
+    return Rect { x: r.x + amount, y: r.y + amount, w: w, h: h }
+end
+
+;; NaN/inf/out-of-range ratios fall back / clamp exactly like `sanitize_ratio` in the Rust code.
+pub fn sanitize_ratio(ratio: f64) -> f64 is
+    if ratio != ratio is return 0.55 end
+    if ratio < 0.1 is return 0.1 end
+    if ratio > 0.9 is return 0.9 end
+    return ratio
+end
+
+fn split_master(area: Rect, ratio: f64, gap: int, side: int) -> [Rect] is
+    if side == 0 || side == 1 is
+        let mw0: int = round_nonneg((area.w - gap + 0.0) * ratio)
+        let mw: int = imin(imax(mw0, 0), area.w)
+        let sw: int = imax(area.w - mw - gap, 0)
+        if side == 0 is
+            return [Rect { x: area.x, y: area.y, w: mw, h: area.h }, Rect { x: area.x + mw + gap, y: area.y, w: sw, h: area.h }]
+        end
+        return [Rect { x: area.x + sw + gap, y: area.y, w: mw, h: area.h }, Rect { x: area.x, y: area.y, w: sw, h: area.h }]
+    end
+    let mh0: int = round_nonneg((area.h - gap + 0.0) * ratio)
+    let mh: int = imin(imax(mh0, 0), area.h)
+    let sh: int = imax(area.h - mh - gap, 0)
+    if side == 2 is
+        return [Rect { x: area.x, y: area.y, w: area.w, h: mh }, Rect { x: area.x, y: area.y + mh + gap, w: area.w, h: sh }]
+    end
+    return [Rect { x: area.x, y: area.y + sh + gap, w: area.w, h: mh }, Rect { x: area.x, y: area.y, w: area.w, h: sh }]
+end
+
+fn stack_layout(area: Rect, count: int, gap: int, side: int) -> [Rect] is
+    let mut out: [Rect] = []
+    if count <= 0 is return out end
+    let total_gaps: int = gap * imax(count - 1, 0)
+    if side == 0 || side == 1 is
+        let each_h: int = imax((area.h - total_gaps) / count, 0)
+        let mut y: int = area.y
+        let mut i: int = 0
+        while i < count is
+            let mut h: int = each_h
+            if i == count - 1 is h = (area.y + area.h) - y end
+            out.push(Rect { x: area.x, y: y, w: area.w, h: imax(h, 0) })
+            y += h + gap
+            i += 1
+        end
+        return out
+    end
+    let each_w: int = imax((area.w - total_gaps) / count, 0)
+    let mut x: int = area.x
+    let mut i: int = 0
+    while i < count is
+        let mut w: int = each_w
+        if i == count - 1 is w = (area.x + area.w) - x end
+        out.push(Rect { x: x, y: area.y, w: imax(w, 0), h: area.h })
+        x += w + gap
+        i += 1
+    end
+    return out
+end
+
+;; One rect per window (index 0 = master). Same contract as `compute_layout` in Rust.
+pub fn compute_layout(area: Rect, window_count: int, cfg: TilingConfig) -> [Rect] is
+    let mut out: [Rect] = []
+    if window_count <= 0 is return out end
+    let usable: Rect = inset(area, cfg.gaps_px)
+    if usable.w <= 0 || usable.h <= 0 is
+        let z: Rect = Rect { x: usable.x, y: usable.y, w: imax(usable.w, 0), h: imax(usable.h, 0) }
+        let mut i: int = 0
+        while i < window_count is
+            out.push(z)
+            i += 1
+        end
+        return out
+    end
+    if window_count == 1 is
+        out.push(usable)
+        return out
+    end
+    let ratio: f64 = sanitize_ratio(cfg.master_ratio)
+    let gap: int = imax(cfg.gaps_px, 0)
+    let parts: [Rect] = split_master(usable, ratio, gap, cfg.stack_side)
+    out.push(parts[0])
+    let rest: [Rect] = stack_layout(parts[1], window_count - 1, gap, cfg.stack_side)
+    let mut i: int = 0
+    while i < array_len(rest) is
+        out.push(rest[i])
+        i += 1
+    end
+    return out
+end
