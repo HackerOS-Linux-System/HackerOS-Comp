@@ -1,0 +1,340 @@
+using "2026"
+use "hlib -> volcan" from "vc"
+mod keep
+
+;; The ONLY module that talks to volcan (Louvre bindings, built as an hlib with a C-ABI facade).
+;; Everything else in the compositor goes through these typed helpers, so the hlib surface
+;; used by HackerOS-Comp is visible in one file and `scripts/gen-keep.sh` can keep
+;; `vcn_keep.h#` (see its header) in sync with it.
+
+;; ── lists ────────────────────────────────────────────────────────────────────────────
+fn ints(l: List_Int) -> [int] is
+    let mut out: [int] = []
+    let n: int = vc::List_Int_len(l)
+    let mut i: int = 0
+    while i < n is
+        out.push(vc::List_Int_get(l, i))
+        i += 1
+    end
+    vc::List_Int_free(l)
+    return out
+end
+
+pub fn toplevels() -> [int] is
+    return ints(vc::toplevel_list())
+end
+
+pub fn outputs() -> [int] is
+    return ints(vc::output_list())
+end
+
+;; ── compositor lifecycle ────────────────────────────────────────────────────────────────
+pub fn boot(socket_name: string) -> bool is
+    return vc::compositor_boot(socket_name)
+end
+
+pub fn running() -> bool is
+    return vc::compositor_running()
+end
+
+pub fn dispatch(timeout_ms: int) -> int is
+    return vc::compositor_dispatch(timeout_ms)
+end
+
+pub fn stop() is
+    vc::compositor_stop()
+end
+
+pub fn destroy() is
+    vc::compositor_destroy()
+end
+
+pub fn last_error() -> string is
+    return vc::compositor_last_error()
+end
+
+pub fn setenv(name: string, value: string) is
+    vc::compositor_setenv(name, value, true)
+end
+
+pub fn spawn(command: string) -> bool is
+    return vc::compositor_spawn(command)
+end
+
+;; ── events ──────────────────────────────────────────────────────────────────────────────
+pub struct Ev is
+    pub kind: int
+    pub a: int
+    pub b: int
+    pub c: int
+    pub x: f64
+    pub y: f64
+end
+
+pub fn next_event() -> Ev is
+    let e: Event = vc::event_next()
+    let out: Ev = Ev {
+        kind: vc::Event_get_kind(e), a: vc::Event_get_a(e), b: vc::Event_get_b(e),
+        c: vc::Event_get_c(e), x: vc::Event_get_x(e), y: vc::Event_get_y(e)
+    }
+    vc::Event_free(e)
+    return out
+end
+
+;; ── windows ─────────────────────────────────────────────────────────────────────────────
+pub fn valid(h: int) -> bool is
+    return vc::surface_valid(h)
+end
+
+pub fn role(h: int) -> int is
+    return vc::surface_role(h)
+end
+
+pub fn mapped(h: int) -> bool is
+    return vc::surface_mapped(h)
+end
+
+pub fn title(h: int) -> string is
+    return vc::toplevel_title(h)
+end
+
+pub fn app_id(h: int) -> string is
+    return vc::toplevel_app_id(h)
+end
+
+pub fn move_to(h: int, x: int, y: int) is
+    vc::surface_move(h, x, y)
+end
+
+pub fn raise(h: int) is
+    vc::surface_raise(h)
+end
+
+pub fn resize(h: int, w: int, hh: int) is
+    vc::toplevel_resize(h, w, hh)
+end
+
+pub fn close(h: int) is
+    vc::toplevel_close(h)
+end
+
+pub fn focus(h: int) is
+    vc::toplevel_focus(h)
+end
+
+pub fn set_maximized(h: int, on: bool) is
+    vc::toplevel_set_maximized(h, on)
+end
+
+pub fn set_fullscreen(h: int, on: bool) is
+    vc::toplevel_set_fullscreen(h, on)
+end
+
+pub fn set_minimized(h: int, on: bool) is
+    vc::toplevel_set_minimized(h, on)
+end
+
+pub fn win_x(h: int) -> int is
+    return vc::toplevel_window_x(h)
+end
+
+pub fn win_y(h: int) -> int is
+    return vc::toplevel_window_y(h)
+end
+
+pub fn win_w(h: int) -> int is
+    return vc::toplevel_window_width(h)
+end
+
+pub fn win_h(h: int) -> int is
+    return vc::toplevel_window_height(h)
+end
+
+pub fn keyboard_focus() -> int is
+    return vc::keyboard_focus()
+end
+
+pub fn surface_at(x: f64, y: f64) -> int is
+    return vc::surface_at_point(x, y)
+end
+
+;; ── outputs ─────────────────────────────────────────────────────────────────────────────
+pub struct OutGeo is
+    pub handle: int
+    pub name: string
+    pub x: int
+    pub y: int
+    pub w: int
+    pub h: int
+    pub scale: f64
+    pub refresh_mhz: int
+    pub ax: int      ;; usable area (panels/layer-shell excluded)
+    pub ay: int
+    pub aw: int
+    pub ah: int
+end
+
+pub fn output_geo(o: int) -> OutGeo is
+    let mut refresh: int = 0
+    let mi: int = vc::output_current_mode(o)
+    if mi >= 0 is
+        let m: OutputMode = vc::output_mode(o, mi)
+        refresh = vc::OutputMode_get_refresh_mhz(m)
+        vc::OutputMode_free(m)
+    end
+    return OutGeo {
+        handle: o, name: vc::output_name(o), x: vc::output_x(o), y: vc::output_y(o),
+        w: vc::output_width(o), h: vc::output_height(o), scale: vc::output_scale(o),
+        refresh_mhz: refresh, ax: vc::output_available_x(o), ay: vc::output_available_y(o),
+        aw: vc::output_available_width(o), ah: vc::output_available_height(o)
+    }
+end
+
+pub fn output_blank(o: int, on: bool) is
+    vc::output_blank(o, on)
+end
+
+pub fn output_screenshot(o: int, path: string) -> bool is
+    return vc::output_screenshot(o, path)
+end
+
+pub fn output_set_transform(o: int, t: int) is
+    vc::output_set_transform(o, t)
+end
+
+pub fn output_set_scale(o: int, s: f64) is
+    vc::output_set_scale(o, s)
+end
+
+;; ── input ───────────────────────────────────────────────────────────────────────────────
+pub fn mods() -> int is
+    return vc::mods_xkb()
+end
+
+pub fn key_code(name: string) -> int is
+    return vc::key_code(name)
+end
+
+pub fn mod_from_name(name: string) -> int is
+    return vc::mod_from_name(name)
+end
+
+pub fn set_keymap(layout: string, variant: string, options: string) -> bool is
+    return vc::keyboard_set_keymap(layout, variant, options)
+end
+
+pub fn set_repeat(rate: int, delay: int) is
+    vc::keyboard_set_repeat(rate, delay)
+end
+
+pub fn cursor_x() -> f64 is
+    return vc::cursor_x()
+end
+
+pub fn cursor_y() -> f64 is
+    return vc::cursor_y()
+end
+
+pub fn cursor_move_to(x: f64, y: f64) is
+    vc::cursor_move_to(x, y)
+end
+
+pub fn cursor_theme(name: string) -> bool is
+    return vc::cursor_theme(name)
+end
+
+pub fn key_tap(code: int) is
+    vc::keyboard_tap(code)
+end
+
+pub fn key_send(code: int, down: bool) is
+    vc::keyboard_send_key(code, down)
+end
+
+pub fn config_set(key: string, value: string) is
+    vc::config_set(key, value)
+end
+
+pub fn input_apply() -> int is
+    return vc::input_apply()
+end
+
+;; ── look ────────────────────────────────────────────────────────────────────────────────
+pub fn wallpaper_set(path: string) -> bool is
+    return vc::wallpaper_set(path, 0)
+end
+
+pub fn wallpaper_clear() is
+    vc::wallpaper_clear()
+end
+
+pub fn style_enable(on: bool) is
+    vc::style_enable(on)
+end
+
+pub fn style_border(width: int, active_rgb: int, inactive_rgb: int) is
+    vc::style_border(width, active_rgb, inactive_rgb)
+end
+
+;; ── session / idle ────────────────────────────────────────────────────────────────────
+pub fn session_lock_allow(on: bool) is
+    vc::session_lock_allow(on)
+end
+
+pub fn session_locked() -> bool is
+    return vc::session_locked()
+end
+
+pub fn session_force_unlock() is
+    vc::session_force_unlock()
+end
+
+pub fn idle_hint(on: bool) is
+    vc::idle_hint(on)
+end
+
+pub fn idle_inhibited() -> bool is
+    return vc::idle_inhibited()
+end
+
+pub fn clock_ms() -> int is
+    return vc::clock_now_ms()
+end
+
+;; ── xwayland ────────────────────────────────────────────────────────────────────────────
+pub fn xwayland_start(display: string, program: string) -> string is
+    let x: Xwl = vc::xwayland_start(display, program)
+    let d: string = vc::Xwl_get_display(x)
+    let up: bool = vc::Xwl_get_running(x)
+    if !up is return "" end
+    return d
+end
+
+;; ── IPC (volcan line socket; hackeros-comp multiplexes its protocols on it, see ipc.h#) ──
+pub fn ipc_listen(path: string) -> bool is
+    return vc::ipc_listen(path)
+end
+
+pub fn ipc_poll() -> bool is
+    return vc::ipc_poll()
+end
+
+pub fn ipc_line() -> string is
+    return vc::ipc_line()
+end
+
+pub fn ipc_reply(text: string) -> bool is
+    return vc::ipc_reply(text)
+end
+
+pub fn ipc_subscribe() -> bool is
+    return vc::ipc_subscribe()
+end
+
+pub fn ipc_publish(line: string) -> int is
+    return vc::ipc_publish(line)
+end
+
+pub fn ipc_subscribers() -> int is
+    return vc::ipc_subscriber_count()
+end
