@@ -1,0 +1,128 @@
+using "2026"
+use "std -> conv" from "conv"
+mod consts
+mod keybind
+mod config
+mod vcn
+mod state
+
+;; Actions (keybindings + IPC) and volcan event handling — port of src/input + src/events.
+
+pub fn terminal_cmd() -> string is
+    return "hackeros-terminal"
+end
+
+;; Runs one named action. Returns false when the action is unknown.
+pub fn run_action(s: state::State, action: string) -> bool is
+    if action == "close_window" is state::close_window(s, s.focused)
+    else if action == "toggle_fullscreen" is state::toggle_fullscreen(s, s.focused)
+    else if action == "toggle_floating" is state::toggle_floating(s, s.focused)
+    else if action == "cycle_windows" is state::cycle_windows(s)
+    else if action == "launch_terminal" is vcn::spawn(terminal_cmd())
+    else if action == "minimize" is state::minimize(s, s.focused)
+    else if action == "toggle_maximize" is
+        let i: int = state::index_of(s, s.focused)
+        if i >= 0 is state::set_maximized(s, s.focused, !s.wins[i].maximized) end
+    else if action == "next_workspace" is state::switch_workspace(s, (s.current_ws + 1) % s.ws_count)
+    else if action == "prev_workspace" is state::switch_workspace(s, (s.current_ws + s.ws_count - 1) % s.ws_count)
+    else if action == "toggle_tiling" is state::set_tiling(s, s.current_ws, !s.ws_tiling[s.current_ws])
+    else if action == "reload_config" is s.reload_requested = true
+    else if action == "quit" is s.running = false
+    else if action.starts_with("workspace_") is
+        let n: int = conv::str_to_int(str_sub(action, 10, str_len(action)))
+        if n < 1 is return false end
+        state::switch_workspace(s, n - 1)
+    else if action.starts_with("move_to_workspace_") is
+        let n: int = conv::str_to_int(str_sub(action, 18, str_len(action)))
+        if n < 1 is return false end
+        state::move_to_workspace(s, s.focused, n - 1)
+    else if action.starts_with("exec:") is vcn::spawn(str_sub(action, 5, str_len(action)))
+    else is return false end
+    return true
+end
+
+pub fn reload(s: state::State) is
+    let cfg: config::Config = config::load_for(s.extern_name)
+    s.cfg = cfg
+    state::rebuild_bindings(s)
+    state::set_workspace_count(s, cfg.ws_count)
+    vcn::set_repeat(cfg.repeat_rate, cfg.repeat_delay)
+    state::relayout(s)
+    state::note(s, "config reloaded")
+end
+
+fn begin_grab(s: state::State, kind: int, id: int) is
+    let i: int = state::index_of(s, id)
+    if i < 0 is return end
+    state::toggle_floating_on(s, id)
+    s.grab = state::Grab { kind: kind, win: id, cx: vcn::cursor_x(), cy: vcn::cursor_y(),
+        wx: vcn::win_x(id), wy: vcn::win_y(id), ww: vcn::win_w(id), wh: vcn::win_h(id) }
+end
+
+fn update_grab(s: state::State, x: f64, y: f64) is
+    if s.grab.kind == 0 is return end
+    let dx: int = conv::float_to_int(x - s.grab.cx)
+    let dy: int = conv::float_to_int(y - s.grab.cy)
+    let i: int = state::index_of(s, s.grab.win)
+    if i < 0 is s.grab.kind = 0 return end
+    if s.grab.kind == 1 is
+        s.wins[i].fx = s.grab.wx + dx
+        s.wins[i].fy = s.grab.wy + dy
+        vcn::move_to(s.grab.win, s.wins[i].fx, s.wins[i].fy)
+    else is
+        let mut nw: int = s.grab.ww + dx
+        let mut nh: int = s.grab.wh + dy
+        if nw < 80 is nw = 80 end
+        if nh < 60 is nh = 60 end
+        s.wins[i].fw = nw
+        s.wins[i].fh = nh
+        vcn::resize(s.grab.win, nw, nh)
+    end
+end
+
+;; Handles one volcan event. a/b/c semantics follow volcan app.hcs.
+pub fn handle_event(s: state::State, e: vcn::Ev) is
+    let k: int = e.kind
+    if k == consts::EV_SURFACE_MAPPED is
+        if vcn::role(e.a) == consts::ROLE_TOPLEVEL is state::add_window(s, e.a) end
+    else if k == consts::EV_SURFACE_UNMAPPED || k == consts::EV_SURFACE_DESTROYED is
+        state::remove_window(s, e.a)
+    else if k == consts::EV_TOPLEVEL_TITLE || k == consts::EV_TOPLEVEL_APP_ID is
+        state::update_title(s, e.a)
+    else if k == consts::EV_MAXIMIZE_REQUEST is state::set_maximized(s, e.a, true)
+    else if k == consts::EV_UNMAXIMIZE_REQUEST is state::set_maximized(s, e.a, false)
+    else if k == consts::EV_FULLSCREEN_REQUEST is state::set_fullscreen(s, e.a, true)
+    else if k == consts::EV_UNFULLSCREEN_REQUEST is state::set_fullscreen(s, e.a, false)
+    else if k == consts::EV_MINIMIZE_REQUEST is state::minimize(s, e.a)
+    else if k == consts::EV_UNMINIMIZE_REQUEST is state::unminimize(s, e.a)
+    else if k == consts::EV_CLOSE_REQUEST is state::close_window(s, e.a)
+    else if k == consts::EV_ACTIVATE_REQUEST is state::focus_window(s, e.a)
+    else if k == consts::EV_MOVE_REQUEST is begin_grab(s, 1, e.a)
+    else if k == consts::EV_RESIZE_REQUEST is begin_grab(s, 2, e.a)
+    else if k == consts::EV_POINTER_MOVE is
+        s.last_input_ms = vcn::clock_ms()
+        update_grab(s, e.x, e.y)
+        if s.cfg.focus_follows_mouse && s.grab.kind == 0 is
+            let id: int = vcn::surface_at(e.x, e.y)
+            if id != 0 && id != s.focused && state::has(s, id) is state::focus_window(s, id) end
+        end
+    else if k == consts::EV_POINTER_BUTTON is
+        s.last_input_ms = vcn::clock_ms()
+        if e.b == 0 is s.grab.kind = 0
+        else is
+            let id: int = vcn::surface_at(vcn::cursor_x(), vcn::cursor_y())
+            if id != 0 && state::has(s, id) && id != s.focused is state::focus_window(s, id) end
+        end
+    else if k == consts::EV_KEY is
+        s.last_input_ms = vcn::clock_ms()
+        if e.b == 1 is
+            let name: string = keybind::action_for(s.kb, vcn::mods(), e.a)
+            if name != "" is run_action(s, name) end
+        end
+    else if k == consts::EV_SESSION_LOCK_REQUEST is
+        s.locked = true
+        state::note(s, "session lock requested")
+    else if k == consts::EV_OUTPUT_PLUGGED || k == consts::EV_OUTPUT_UNPLUGGED is
+        state::relayout(s)
+    end
+end
