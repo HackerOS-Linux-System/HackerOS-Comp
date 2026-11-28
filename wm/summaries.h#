@@ -1,0 +1,9 @@
+using "2026"
+
+;; Runtime-dir helper shared by every client (port of wm/src/summaries.rs; the Summary structs
+;; themselves now live in the compositor's state.h# since H# has no serde — they are plain JSON).
+
+pub fn runtime_dir(xdg_runtime_dir: string) -> string is
+    if xdg_runtime_dir != "" is return xdg_runtime_dir end
+    return "/tmp"
+end
