@@ -1,0 +1,48 @@
+using "2026"
+
+;; Client side of the sde JSON protocol for `hackeros-comp --extern hacker-mode`
+;; (port of hacker-mode/src/protocol.rs). One request = one line of JSON, one response line back.
+;;   → {"id":N,"method":"<snake_case>","params":{…}}
+;;   ← {"id":N,"status":"ok","result":{"kind":"none|pong|windows|workspaces|outputs","items":[…]}}
+;;   ← {"id":N,"status":"err","message":"…"}
+;; After "subscribe" the server also pushes {"event":"windows"|"workspaces","data":[…]} and
+;; {"event":"compositor_shutting_down"}.
+;; Window fields: focused/minimized/maximized/floating.
+
+pub fn socket_name() -> string is
+    return "hacker-mode.sock"
+end
+
+pub fn request(id: int, method: string, params: string) -> string is
+    if params == "" is return "{\"id\":" + to_string(id) + ",\"method\":\"" + method + "\"}" end
+    return "{\"id\":" + to_string(id) + ",\"method\":\"" + method + "\",\"params\":" + params + "}"
+end
+
+pub fn ping(id: int) -> string is return request(id, "ping", "") end
+pub fn list_windows(id: int) -> string is return request(id, "list_windows", "") end
+pub fn list_workspaces(id: int) -> string is return request(id, "list_workspaces", "") end
+pub fn list_outputs(id: int) -> string is return request(id, "list_outputs", "") end
+pub fn subscribe(id: int) -> string is return request(id, "subscribe", "") end
+pub fn reload_config(id: int) -> string is return request(id, "reload_config", "") end
+pub fn shutdown(id: int) -> string is return request(id, "shutdown", "") end
+pub fn focus_window(id: int, win: int) -> string is return request(id, "focus_window", "{\"id\":" + to_string(win) + "}") end
+pub fn close_window(id: int, win: int) -> string is return request(id, "close_window", "{\"id\":" + to_string(win) + "}") end
+pub fn minimize_window(id: int, win: int) -> string is return request(id, "minimize_window", "{\"id\":" + to_string(win) + "}") end
+pub fn unminimize_window(id: int, win: int) -> string is return request(id, "unminimize_window", "{\"id\":" + to_string(win) + "}") end
+pub fn toggle_floating_window(id: int, win: int) -> string is return request(id, "toggle_floating_window", "{\"id\":" + to_string(win) + "}") end
+pub fn switch_workspace(id: int, ws: int) -> string is return request(id, "switch_workspace", "{\"id\":" + to_string(ws) + "}") end
+pub fn maximize_window(id: int, win: int, on: bool) -> string is
+    return request(id, "maximize_window", "{\"id\":" + to_string(win) + ",\"maximized\":" + to_string(on) + "}")
+end
+pub fn move_window_to_workspace(id: int, win: int, ws: int) -> string is
+    return request(id, "move_window_to_workspace", "{\"id\":" + to_string(win) + ",\"workspace\":" + to_string(ws) + "}")
+end
+pub fn set_tiling(id: int, ws: int, on: bool) -> string is
+    return request(id, "set_tiling", "{\"workspace\":" + to_string(ws) + ",\"enabled\":" + to_string(on) + "}")
+end
+pub fn pin_surface(id: int, app_id: string, bottom: bool, thickness_px: int) -> string is
+    let mut edge: string = "top"
+    if bottom is edge = "bottom" end
+    return request(id, "pin_surface", "{\"app_id\":\"" + app_id + "\",\"edge\":\"" + edge + "\",\"thickness_px\":" + to_string(thickness_px) + "}")
+end
+pub fn set_wallpaper(id: int, path: string) -> string is return request(id, "set_wallpaper", "{\"path\":\"" + path + "\"}") end
